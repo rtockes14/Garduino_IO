@@ -153,8 +153,10 @@ const int sendDataDelay = 5000;
 const int sleepDelay = 900000;
 const int wakeDelay = 10000;
 
-String serverName = "https://bluegarden-6f0bc98539d7.herokuapp.com/api/plants";
-String serverSchedule = "https://bluegarden-6f0bc98539d7.herokuapp.com/api/device_info";
+//String serverName = "https://bluegarden-6f0bc98539d7.herokuapp.com/api/plants";
+String serverName = "http://192.168.7.50/api/plants";
+//String serverSchedule = "https://bluegarden-6f0bc98539d7.herokuapp.com/api/device_info";
+String serverSchedule = "http://192.168.7.50/api/device_info";
 
 String DEVICE_ID = "2341";
 
