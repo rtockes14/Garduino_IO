@@ -3,6 +3,7 @@
 #include "uRTCLib.h"
 #include <WiFi.h>
 #include <WiFiManager.h>
+#include "esp_wifi.h"
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
 #include "time.h"
@@ -63,9 +64,24 @@ const int heightOfScreen = 64;
 */
 
  // ------- Wifi Creds --------
-const char* ssid       = "GoBears-2.4";
-const char* password   = "Marlin22#";
+// The network name and password live in include/secrets.h, which git ignores
+// so they never end up on GitHub. Copy include/secrets.example.h to start one.
+#if __has_include("secrets.h")
+#include "secrets.h"
+#else
+#error "Missing include/secrets.h: copy include/secrets.example.h to include/secrets.h and fill in your Wi-Fi name and password"
+#endif
+const char* ssid       = WIFI_SSID;
+const char* password   = WIFI_PASSWORD;
 
+
+// If the network above can't be joined, WiFiManager takes over: it tries the
+// network last chosen through its setup portal, and if that fails it opens its
+// own Wi-Fi network with this name and password. Join it from a phone to pick one.
+const char* setupPortalName     = "Garduino";
+const char* setupPortalPassword = "swordfish";        // 8+ characters
+const unsigned long wifiConnectTimeout = 20000;       // ms to try each network
+const int setupPortalTimeout = 180;                   // s before restarting to try again
 
 const char* ntpServer1 = "pool.ntp.org";
 const char* ntpServer2 = "time.nist.gov";
@@ -90,8 +106,10 @@ struct plantNumber
   int hour;
   int minute;
   int mL;
-  bool wateredToday;
+  long lastWaterDay;    // date of the last watering of any kind (see todayStamp), -1 = never
   int plantState;       // 1. Dry   2. Fair   3. Good   4. Wet
+  int lastScheduledSlot;   // minute-of-week of the last scheduled cycle run, -1 = none
+  long lastScheduledDay;   // date that cycle ran on
 };
 
 const int BOX_HEIGHT = 15;
@@ -141,6 +159,7 @@ unsigned long postInfoPreviousMillis = 0;
 unsigned long menuPreviousMillis = 0;
 unsigned long sleepPreviousMillis = 0;
 unsigned long wakePreviousMillis = 0;
+unsigned long schedulePreviousMillis = 0;
 
 const int animationDelay = 200;
 const int readingDelay = 3000;
@@ -151,6 +170,8 @@ int wateringDelay2 = 3000;
 const int menuDelay = 20000;
 const int sendDataDelay = 5000;
 const int sleepDelay = 900000;
+const unsigned long scheduleDelay = 30000;       // check the server for schedule changes every 30 seconds
+const int FAILSAFE_DEFAULT_ML = 36;              // failsafe amount when a plant has no scheduled amount
 const int wakeDelay = 10000;
 
 //String serverName = "https://bluegarden-6f0bc98539d7.herokuapp.com/api/plants";
@@ -171,8 +192,34 @@ struct tm timeinfo;
 char DaysoftheWeek[8][5] = {"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun", "N/A"};
 char daysOfTheWeek[8][12] = {"Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday", "N/A"};
 
-plantNumber myPlant1 = {"1:", 7, 0, 0, 0, false, 3};
-plantNumber myPlant2 = {"2:", 7, 0, 0, 0, false, 3};
+plantNumber myPlant1 = {"1:", 7, 0, 0, 0, -1, 3, -1, -1};
+plantNumber myPlant2 = {"2:", 7, 0, 0, 0, -1, 3, -1, -1};
+
+bool timeSynced = false;   // true once NTP has given us the real time
+
+// Today's date as one number (year * 1000 + day of year), for "watered today" checks.
+// Comparing dates means there's no midnight reset that can be missed.
+long todayStamp(void)
+{
+  return (timeinfo.tm_year + 1900) * 1000L + timeinfo.tm_yday;
+}
+
+bool wateredToday(const plantNumber &plant)
+{
+  return plant.lastWaterDay == todayStamp();
+}
+
+// The server numbers days 0 = Monday ... 6 = Sunday; tm_wday uses 0 = Sunday.
+int serverWeekday(void)
+{
+  return (timeinfo.tm_wday + 6) % 7;
+}
+
+// Day abbreviation, or "N/A" for "no cycle scheduled" (the server sends 7)
+const char* dayAbbrev(int day)
+{
+  return (day >= 0 && day <= 6) ? DaysoftheWeek[day] : DaysoftheWeek[7];
+}
 
 // 'New Piskel-1', 47x47px
 const unsigned char epd_bitmap_New_Piskel_1 [] PROGMEM = {
@@ -282,30 +329,8 @@ void printLocalTime(void)
     Serial.println("No time available (yet)");
     return;
   }
-  tm* myTime = &timeinfo;
-
-  time_t rawtime;
-  struct tm * timeinfo;
-  char buffer[15];
-
-  time(&rawtime);
-  timeinfo = localtime (&rawtime);
-
-  //strftime (buffer, 80, "%I:%M%p", timeinfo);
-  strftime (buffer, 15, "%H%M%S", timeinfo);
-  //puts(buffer);
-
-  int val = atoi(buffer);
-  //printf("--- %d --- \t", val);
-
-  // if the time is between 11:59:53PM and 6secs later(for readtime) reset watered today bool check
-  if (val >= 235953 && val <= 235959)
-  {
-    myPlant1.wateredToday = false;
-    myPlant2.wateredToday = false;
-  }
-  //Serial.println(&timeinfo, "%A, %B %d %Y %H:%M:%S");
-  Serial.println(myTime, "%H:%M \n");
+  timeSynced = true;
+  Serial.println(&timeinfo, "%H:%M \n");
 }
 
 // Callback function (get's called when time adjusts via NTP)
@@ -580,8 +605,8 @@ void u8g2_lastWater(void)
   {
     u8g2.setFontMode(1);
     u8g2.setDrawColor(1);
-    u8g2.drawStr(41, 5, DaysoftheWeek[myPlant1.DayNumber]);
-    u8g2.drawStr(103, 5, DaysoftheWeek[myPlant2.DayNumber]);
+    u8g2.drawStr(41, 5, dayAbbrev(myPlant1.DayNumber));
+    u8g2.drawStr(103, 5, dayAbbrev(myPlant2.DayNumber));
   }
   else if(menuState == 1)
   {
@@ -589,13 +614,13 @@ void u8g2_lastWater(void)
     {
     u8g2.setFontMode(1);
     u8g2.setDrawColor(1);
-    u8g2.drawStr(92, 5, DaysoftheWeek[myPlant2.DayNumber]);
+    u8g2.drawStr(92, 5, dayAbbrev(myPlant1.DayNumber));
     }
     else if(selector == 2)
     {
       u8g2.setFontMode(1);
       u8g2.setDrawColor(1);
-      u8g2.drawStr(92, 5, DaysoftheWeek[myPlant2.DayNumber]);
+      u8g2.drawStr(92, 5, dayAbbrev(myPlant2.DayNumber));
     }
   }
 }
@@ -618,7 +643,7 @@ void waterStart(char plant)
     delay(wateringDelay1);
     running = false;
     wateringState = false;
-    myPlant1.wateredToday = true;
+    myPlant1.lastWaterDay = todayStamp();
     break;
   case '2':
   
@@ -631,7 +656,7 @@ void waterStart(char plant)
     delay(wateringDelay2);
     running = false;
     wateringState = false;
-    myPlant2.wateredToday = true;
+    myPlant2.lastWaterDay = todayStamp();
     break;
   
   default: 
@@ -654,74 +679,58 @@ void waterEnd(void)
   startState = 0;
 }
 
-void checkSchedule()    // ================ NEEDS WORK
+// Run a plant's scheduled cycle when its day, hour and minute come round.
+// Each cycle runs once (remembered by its minute of the week and the date),
+// so a plant can have several cycles a day but no cycle can run twice.
+void checkScheduledCycle(plantNumber &plant, int plantNum)
 {
-  int hour = timeinfo.tm_hour;
-  int minute = timeinfo.tm_min;
-  int day = timeinfo.tm_wday - 1;
-  //Serial.println(day);
-  //Serial.println(hour);
-  //Serial.println(minute);
-
-  // CHANGE THIS LATER
-  if (
-    day == myPlant1.DayNumber && 
-    hour == myPlant1.hour && 
-    minute == myPlant1.minute && 
-    myPlant1.wateredToday == false)
+  int today = serverWeekday();
+  if (plant.DayNumber != today || plant.hour != timeinfo.tm_hour ||
+      plant.minute != timeinfo.tm_min || plant.mL <= 0)
   {
-    if(!myPlant1.wateredToday)
-    {
-      selector = 1;
-      startCycleActive(counter, counter2, k, selector);
-    }
-    else{
-      //Serial.println("My plant1 was already watered today");
-    }
+    return;
   }
-  if (
-    day == myPlant2.DayNumber && 
-    hour == myPlant2.hour && 
-    minute == myPlant2.minute && 
-    myPlant2.wateredToday == false)    
-    {
-      if(!myPlant2.wateredToday)
-      {
-        selector = 2;
-        startCycleActive(counter, counter2, k, selector);
-      }
-      else{
-        //Serial.println("My plant2 was already watered today");
-      }
-    }
+
+  int slot = today * 1440 + plant.hour * 60 + plant.minute;
+  if (plant.lastScheduledSlot == slot && plant.lastScheduledDay == todayStamp())
+  {
+    return;   // already ran this cycle
+  }
+  plant.lastScheduledSlot = slot;
+  plant.lastScheduledDay = todayStamp();
+
+  Serial.printf("Scheduled cycle for plant %d\n", plantNum);
+  startCycleActive(counter, counter2, k, plantNum);
 }
 
-void checkPlantState(void)  // For automatic watering based on plant sate
+void checkSchedule()
 {
-  if(myPlant1.plantState == 1 )
+  if (!timeSynced)
   {
-    if(!myPlant1.wateredToday)
-    {
-      selector = 1;
-      startCycleActive(counter, counter2, k, selector);
-    }
-    else{
-      //Serial.println("My plant1 was already watered today");
-    }
+    return;
   }
-    if(myPlant2.plantState == 1)
+  checkScheduledCycle(myPlant1, 1);
+  checkScheduledCycle(myPlant2, 2);
+}
+
+// Failsafe watering when the soil reads dry. It only runs on a day the plant
+// hasn't been watered at all (scheduled, manual or an earlier failsafe run),
+// so it runs at most once a day and a bad sensor can't keep the pump going.
+void checkPlantState(void)
+{
+  if (!timeSynced)
   {
-    selector = 2;
-    menuState = true;
-    //wateringState = true;
-    if(!myPlant2.wateredToday)
-    {
-      selector = 2;
-      startCycleActive(counter, counter2, k, selector);
-    }
-    else{
-      //Serial.println("My plant2 was already watered today");
-    }
+    return;
+  }
+  if (myPlant1.plantState == 1 && !wateredToday(myPlant1))
+  {
+    Serial.println("Plant 1 reads dry - failsafe watering");
+    startCycleActive(counter, counter2, k, 1);
+  }
+  if (myPlant2.plantState == 1 && !wateredToday(myPlant2))
+  {
+    Serial.println("Plant 2 reads dry - failsafe watering");
+    startCycleActive(counter, counter2, k, 2);
   }
 }
 
@@ -766,7 +775,7 @@ void determineMoisture(int moisture, int moisture2)
 int determineWateringDelay(int mL)
 {
   // ------ this pump runs 360mL in 30sec >> ~720mL in 60sec   ||   60sec == 60000, 12mL/sec   ||   (desired mL / 12) * 1000== wateringDelay
-  return (mL / 12) * 1000;
+  return (long)mL * 1000 / 12;
 }
 
 void checkMenu(void)
@@ -920,7 +929,7 @@ void singleBoxBig(int counter, byte k)
   int hour = timeinfo.tm_hour;
   int minutes = timeinfo.tm_min;
   //int day = timeinfo.tm_wday;
-  char* wday = DaysoftheWeek[timeinfo.tm_wday];
+  const char* wday = dayAbbrev(serverWeekday());
   char mL_string1[5]; 
   char mL_string2[5];
 
@@ -1152,110 +1161,70 @@ void menuStateReturn(void)
   }
 }
 
-int updatePlantSchedule(String plantName, int nextDay, int nextHour, int nextMinute, int amount)
+// Copy one plant's next cycle from the server's reply. "Plant1" and "Plant2"
+// always map to myPlant1 and myPlant2, whatever the plants are called.
+void applySchedule(plantNumber &plant, int &wateringDelay, JsonVariantConst info)
 {
-  Serial.println(plantName);
+  if (info["Plant_name"].is<const char*>())
+  {
+    plant.name = info["Plant_name"].as<const char*>();
+  }
+  plant.DayNumber = info["Day"].isNull() ? 7 : info["Day"].as<int>();
+  plant.hour = info["Hour"].as<int>();
+  plant.minute = info["Minute"].as<int>();
+  plant.mL = info["Amount"].as<int>();
+  // The failsafe uses the scheduled amount, or a small default if there is none
+  wateringDelay = determineWateringDelay(plant.mL > 0 ? plant.mL : FAILSAFE_DEFAULT_ML);
 
-  if (plantName[0] == myPlant1.name[0])
-  {
-    Serial.println("Plant 1 info updated");
-    myPlant1.name = plantName;
-    myPlant1.DayNumber = nextDay;
-    myPlant1.hour = nextHour;
-    myPlant1.minute = nextMinute;
-    myPlant1.mL = amount;
-    wateringDelay1 = determineWateringDelay(amount);
-  }
-  else if (plantName[0] == myPlant2.name[0])
-  {
-    Serial.println("Plant 2 info updated");
-    myPlant2.name = plantName;
-    myPlant2.DayNumber = nextDay;
-    myPlant2.hour = nextHour;
-    myPlant2.minute = nextMinute;
-    myPlant2.mL = amount;
-    wateringDelay2 = determineWateringDelay(amount);
-  }
-  else{
-    return -1;
-  }
-  return 0;
+  Serial.printf("%s: day %d at %d:%02d, %d mL\n", plant.name.c_str(), plant.DayNumber, plant.hour, plant.minute, plant.mL);
 }
 
 void retrieveSchedule(void)
 {
-  //  if(currentMillis - postInfoPreviousMillis >= 10000) {
-  //  postInfoPreviousMillis = currentMillis;
-    HTTPClient http;
+  if (WiFi.status() != WL_CONNECTED)
+  {
+    return;
+  }
 
-    String serverPath = serverSchedule; 
+  HTTPClient http;
+  http.setConnectTimeout(3000);
+  http.setTimeout(3000);
+  http.begin(serverSchedule);
+  http.addHeader("Content-Type", "application/json");
 
-    int update1Confirm = 0;
-    int update2Confirm = 0;
-    
-    // Your Domain name with URL path or IP address with path
-    http.begin(serverPath.c_str());
-    http.addHeader("Content-Type", "application/json");
-    
-    // If you need Node-RED/server authentication, insert user and password below
-    //http.setAuthorization("REPLACE_WITH_SERVER_USERNAME", "REPLACE_WITH_SERVER_PASSWORD");
-    StaticJsonDocument<200> doc;
-    // Add values in the document
-    
-    doc["device_id"] = DEVICE_ID;
+  JsonDocument request;
+  request["device_id"] = DEVICE_ID;
+  String requestBody;
+  serializeJson(request, requestBody);
 
-    String requestBody;
-    serializeJson(doc, requestBody);
-    
-    int httpResponseCode = http.POST(requestBody);
+  int httpResponseCode = http.POST(requestBody);
 
-    if (httpResponseCode>0) {
-      Serial.print("HTTP Response code: ");
-      Serial.println(httpResponseCode);
-      //String payload = http.getString();
-      deserializeJson(doc, http.getString());
+  if (httpResponseCode == 200)
+  {
+    JsonDocument reply;
+    DeserializationError err = deserializeJson(reply, http.getString());
 
-      String plantName = doc["Plant1"]["Plant_name"];
-      int nextDay = doc["Plant1"]["Day"];
-      int nextHour = doc["Plant1"]["Hour"];
-      int nextMinute = doc["Plant1"]["Minute"];
-      int nextAmount = doc["Plant1"]["Amount"];
-
-      String plant2Name = doc["Plant2"]["Plant_name"];
-      int plant2_nextDay = doc["Plant2"]["Day"];
-      int plant2_nextHour = doc["Plant2"]["Hour"];
-      int plant2_nextMinute = doc["Plant2"]["Minute"];
-      int plant2_nextAmount = doc["Plant2"]["Amount"];
-
-      Serial.println(plantName);
-      Serial.println(nextDay);
-      Serial.println(nextHour);
-      Serial.println(nextMinute);
-      Serial.println(nextAmount);
-      Serial.println("\n");
-
-      Serial.println(plant2Name);
-      Serial.println(plant2_nextDay);
-      Serial.println(plant2_nextHour);
-      Serial.println(plant2_nextMinute);
-      Serial.println(plant2_nextAmount);
-      Serial.println("\n");
-
-      update1Confirm = updatePlantSchedule(plantName, nextDay, nextHour, nextMinute, nextAmount);
-      update2Confirm = updatePlantSchedule(plant2Name, plant2_nextDay, plant2_nextHour, plant2_nextMinute, plant2_nextAmount);
-
-      Serial.print(update1Confirm);
-      Serial.println(update2Confirm);
-      Serial.println("\n");
+    if (err || reply["Plant1"].isNull() || reply["Plant2"].isNull())
+    {
+      // Keep the current schedule rather than replacing it with zeros
+      Serial.print("Schedule reply not understood, keeping current schedule: ");
+      Serial.println(err.c_str());
     }
-    else {
-      Serial.print("Error code 2: ");
-      Serial.println(httpResponseCode);
+    else
+    {
+      applySchedule(myPlant1, wateringDelay1, reply["Plant1"]);
+      applySchedule(myPlant2, wateringDelay2, reply["Plant2"]);
     }
-    http.end();
+  }
+  else
+  {
+    Serial.print("Error code 2: ");
+    Serial.println(httpResponseCode);
+  }
+  http.end();
 
-    shortName1 = myPlant1.name.substring(0, 9);
-    shortName2 = myPlant2.name.substring(0, 9);
+  shortName1 = myPlant1.name.substring(0, 9);
+  shortName2 = myPlant2.name.substring(0, 9);
 }
 
 void postData(void)
@@ -1306,8 +1275,6 @@ void postData(void)
     // Free resources
     http.end();
 
-    retrieveSchedule();
- 
     colorSelect('o');
   }
 }
@@ -1363,6 +1330,106 @@ void sleepWakeTimer()
 }
 
 
+// Three centred lines in a frame, drawn straight away (for status updates)
+void drawStatusScreen(String line1, String line2, String line3)
+{
+  const int maxChars = 20;   // what fits across the screen
+  line1 = line1.substring(0, maxChars);
+  line2 = line2.substring(0, maxChars);
+  line3 = line3.substring(0, maxChars);
+
+  u8g2.clearBuffer();
+  u8g2_prepare();
+  u8g2.setFontMode(2);
+  u8g2.setDrawColor(1);
+  u8g2.drawRFrame(1, 1, 126, 62, 3);
+  u8g2.drawStr((widthOfScreen - 6 * line1.length()) / 2, (heightOfScreen / 2) - 17, line1.c_str());
+  u8g2.drawStr((widthOfScreen - 6 * line2.length()) / 2, (heightOfScreen / 2) - 5, line2.c_str());
+  u8g2.drawStr((widthOfScreen - 6 * line3.length()) / 2, (heightOfScreen / 2) + 7, line3.c_str());
+  u8g2.sendBuffer();
+}
+
+// Try to join one network, giving up after wifiConnectTimeout.
+// Shows progress on the screen while it tries.
+bool tryWiFi(const char* networkName, const char* networkPassword)
+{
+  Serial.printf("Connecting to %s ", networkName);
+  WiFi.disconnect();
+  WiFi.begin(networkName, networkPassword);
+
+  unsigned long start = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - start < wifiConnectTimeout)
+  {
+    int secondsLeft = (wifiConnectTimeout - (millis() - start) + 999) / 1000;
+    drawStatusScreen("CONNECTING TO", networkName, "TRYING... " + String(secondsLeft) + "s");
+    delay(500);
+    Serial.print(".");
+  }
+
+  if (WiFi.status() == WL_CONNECTED)
+  {
+    Serial.print(" CONNECTED, IP ");
+    Serial.println(WiFi.localIP());
+    drawStatusScreen("WIFI CONNECTED", networkName, WiFi.localIP().toString());
+    delay(3000);
+    return true;
+  }
+
+  Serial.printf(" failed (status %d)\n", WiFi.status());
+  // Status 1 = network not found; 4 or 6 = usually a wrong password
+  drawStatusScreen("COULDN'T JOIN", networkName,
+                   WiFi.status() == WL_NO_SSID_AVAIL ? "NETWORK NOT FOUND" : "CHECK PASSWORD");
+  delay(3000);
+  return false;
+}
+
+// Join Wi-Fi: the hardcoded network first. Only if that fails is WiFiManager
+// used: it tries the network last chosen through its setup portal, and if that
+// fails too it opens the portal. If nobody sets it up in time, restart and repeat.
+void connectWiFi(void)
+{
+  WiFi.mode(WIFI_STA);   // also loads the network saved through WiFiManager
+
+  // Remember WiFiManager's saved network, then stop the hardcoded attempt
+  // from overwriting it
+  wifi_config_t saved = {};
+  esp_wifi_get_config(WIFI_IF_STA, &saved);
+  esp_wifi_set_storage(WIFI_STORAGE_RAM);
+
+  if (tryWiFi(ssid, password))
+  {
+    return;
+  }
+
+  // Hardcoded network failed: hand over to WiFiManager
+  esp_wifi_set_storage(WIFI_STORAGE_FLASH);     // keep what's chosen in the portal
+  esp_wifi_set_config(WIFI_IF_STA, &saved);     // give WiFiManager its saved network back
+  Serial.println("Hardcoded Wi-Fi failed, starting WiFiManager");
+  drawStatusScreen("WIFI MANAGER", "TRYING SAVED", "NETWORK...");
+
+  WiFiManager wm;
+  wm.setConnectTimeout(20);
+  wm.setConfigPortalTimeout(setupPortalTimeout);
+  wm.setAPCallback([](WiFiManager*) {
+    Serial.printf("Setup portal open: join the \"%s\" network to choose Wi-Fi\n", setupPortalName);
+    drawStatusScreen("NO WIFI - JOIN", setupPortalName, "ON PHONE TO SET UP");
+  });
+
+  if (!wm.autoConnect(setupPortalName, setupPortalPassword))
+  {
+    Serial.println("No Wi-Fi set up, restarting to try again");
+    drawStatusScreen("NO WIFI", "RESTARTING TO", "TRY AGAIN");
+    delay(2000);
+    ESP.restart();
+  }
+
+  Serial.print("Connected through WiFiManager, IP ");
+  Serial.println(WiFi.localIP());
+  drawStatusScreen("WIFI CONNECTED", WiFi.SSID(), WiFi.localIP().toString());
+  delay(3000);
+}
+
+
 // =======================================================================================================================================================================================================
 
 //                      SETUP 
@@ -1400,33 +1467,10 @@ void setup(void)
    */
   //configTzTime(time_zone, ntpServer1, ntpServer2);
 
-  //connect to WiFi
-  //Serial.printf("Connecting to %s ", ssid);
-  WiFi.begin(ssid, password);
-
-  //WiFiManager, Local intialization. Once its business is done, there is no need to keep it around
-  //WiFiManager wm;
-
-  // reset settings - wipe stored credentials for testing
-  // these are stored by the esp library
-  //wm.resetSettings();                         // ---------------- UNCOMMENT THIS TO RESET THE WIFI AND REQUIRE AP CREDENTIALS AGAIN (FOR TESTING)
-
-  //bool res;
-    // res = wm.autoConnect(); // auto generated AP name from chipid
-    // res = wm.autoConnect("AutoConnectAP"); // anonymous ap
-    //res = wm.autoConnect("Garduino","swordfish"); // password protected ap
-
-    //if(!res) {
-        //Serial.println("Failed to connect");
-        // ESP.restart();
-    //}
-  while (WiFi.status() != WL_CONNECTED) {
-      delay(500);
-      Serial.print(".");
-  }
-  Serial.println(" CONNECTED");
-
+  // Start the screen first so Wi-Fi setup can show messages on it
   u8g2.begin();
+
+  connectWiFi();
 
   //dht.begin();
 
@@ -1482,6 +1526,7 @@ void setup(void)
   calibrateSensorsWet();
 
   retrieveSchedule();
+  schedulePreviousMillis = millis();
   Serial.println("Retrieved Schedules\n\n");
   
   initSetup = true;
@@ -1584,6 +1629,13 @@ void loop(void)
   }
 
   postData();
+
+  // Check the server for schedule changes every 30 seconds
+  if (currentMillis - schedulePreviousMillis >= scheduleDelay)
+  {
+    schedulePreviousMillis = currentMillis;
+    retrieveSchedule();
+  }
 
   u8g2.clearBuffer();
 
