@@ -3,7 +3,6 @@
 #include "uRTCLib.h"
 #include <WiFi.h>
 #include <WiFiManager.h>
-#include "esp_wifi.h"
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
 #include "time.h"
@@ -63,24 +62,14 @@ const int heightOfScreen = 64;
  ======================================================================================================
 */
 
- // ------- Wifi Creds --------
-// The network name and password live in include/secrets.h, which git ignores
-// so they never end up on GitHub. Copy include/secrets.example.h to start one.
-#if __has_include("secrets.h")
-#include "secrets.h"
-#else
-#error "Missing include/secrets.h: copy include/secrets.example.h to include/secrets.h and fill in your Wi-Fi name and password"
-#endif
-const char* ssid       = WIFI_SSID;
-const char* password   = WIFI_PASSWORD;
-
-
-// If the network above can't be joined, WiFiManager takes over: it tries the
-// network last chosen through its setup portal, and if that fails it opens its
-// own Wi-Fi network with this name and password. Join it from a phone to pick one.
+ // ------- Wifi --------
+// Wi-Fi is handled by WiFiManager: it joins the network saved in flash. If
+// there isn't one, or it can't connect, it opens its own Wi-Fi network with
+// this name and password. Join it from a phone to choose a network; the choice
+// is saved, so it's only needed again if that network changes.
 const char* setupPortalName     = "Garduino";
 const char* setupPortalPassword = "swordfish";        // 8+ characters
-const unsigned long wifiConnectTimeout = 20000;       // ms to try each network
+const int wifiConnectTimeout = 20;                    // s to try the saved network
 const int setupPortalTimeout = 180;                   // s before restarting to try again
 
 const char* ntpServer1 = "pool.ntp.org";
@@ -1349,71 +1338,30 @@ void drawStatusScreen(String line1, String line2, String line3)
   u8g2.sendBuffer();
 }
 
-// Try to join one network, giving up after wifiConnectTimeout.
-// Shows progress on the screen while it tries.
-bool tryWiFi(const char* networkName, const char* networkPassword)
-{
-  Serial.printf("Connecting to %s ", networkName);
-  WiFi.disconnect();
-  WiFi.begin(networkName, networkPassword);
-
-  unsigned long start = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - start < wifiConnectTimeout)
-  {
-    int secondsLeft = (wifiConnectTimeout - (millis() - start) + 999) / 1000;
-    drawStatusScreen("CONNECTING TO", networkName, "TRYING... " + String(secondsLeft) + "s");
-    delay(500);
-    Serial.print(".");
-  }
-
-  if (WiFi.status() == WL_CONNECTED)
-  {
-    Serial.print(" CONNECTED, IP ");
-    Serial.println(WiFi.localIP());
-    drawStatusScreen("WIFI CONNECTED", networkName, WiFi.localIP().toString());
-    delay(3000);
-    return true;
-  }
-
-  Serial.printf(" failed (status %d)\n", WiFi.status());
-  // Status 1 = network not found; 4 or 6 = usually a wrong password
-  drawStatusScreen("COULDN'T JOIN", networkName,
-                   WiFi.status() == WL_NO_SSID_AVAIL ? "NETWORK NOT FOUND" : "CHECK PASSWORD");
-  delay(3000);
-  return false;
-}
-
-// Join Wi-Fi: the hardcoded network first. Only if that fails is WiFiManager
-// used: it tries the network last chosen through its setup portal, and if that
-// fails too it opens the portal. If nobody sets it up in time, restart and repeat.
+// Join Wi-Fi through WiFiManager, showing progress on the screen.
+// If nobody sets it up through the portal in time, restart and try again.
 void connectWiFi(void)
 {
-  WiFi.mode(WIFI_STA);   // also loads the network saved through WiFiManager
-
-  // Remember WiFiManager's saved network, then stop the hardcoded attempt
-  // from overwriting it
-  wifi_config_t saved = {};
-  esp_wifi_get_config(WIFI_IF_STA, &saved);
-  esp_wifi_set_storage(WIFI_STORAGE_RAM);
-
-  if (tryWiFi(ssid, password))
-  {
-    return;
-  }
-
-  // Hardcoded network failed: hand over to WiFiManager
-  esp_wifi_set_storage(WIFI_STORAGE_FLASH);     // keep what's chosen in the portal
-  esp_wifi_set_config(WIFI_IF_STA, &saved);     // give WiFiManager its saved network back
-  Serial.println("Hardcoded Wi-Fi failed, starting WiFiManager");
-  drawStatusScreen("WIFI MANAGER", "TRYING SAVED", "NETWORK...");
+  WiFi.mode(WIFI_STA);
 
   WiFiManager wm;
-  wm.setConnectTimeout(20);
+  wm.setConnectTimeout(wifiConnectTimeout);
   wm.setConfigPortalTimeout(setupPortalTimeout);
   wm.setAPCallback([](WiFiManager*) {
     Serial.printf("Setup portal open: join the \"%s\" network to choose Wi-Fi\n", setupPortalName);
     drawStatusScreen("NO WIFI - JOIN", setupPortalName, "ON PHONE TO SET UP");
   });
+
+  String savedNetwork = wm.getWiFiSSID(true);
+  if (savedNetwork.length() > 0)
+  {
+    Serial.printf("Connecting to %s\n", savedNetwork.c_str());
+    drawStatusScreen("CONNECTING TO", savedNetwork, "PLEASE WAIT...");
+  }
+  else
+  {
+    Serial.println("No saved Wi-Fi network");
+  }
 
   if (!wm.autoConnect(setupPortalName, setupPortalPassword))
   {
@@ -1423,7 +1371,9 @@ void connectWiFi(void)
     ESP.restart();
   }
 
-  Serial.print("Connected through WiFiManager, IP ");
+  Serial.print("Connected to ");
+  Serial.print(WiFi.SSID());
+  Serial.print(", IP ");
   Serial.println(WiFi.localIP());
   drawStatusScreen("WIFI CONNECTED", WiFi.SSID(), WiFi.localIP().toString());
   delay(3000);
