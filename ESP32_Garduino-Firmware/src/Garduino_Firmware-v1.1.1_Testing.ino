@@ -1170,8 +1170,14 @@ void applySchedule(plantNumber &plant, int &wateringDelay, JsonVariantConst info
 
 void retrieveSchedule(void)
 {
+  Serial.print("\nChecking schedule: ");
+  Serial.println(serverSchedule);
+
   if (WiFi.status() != WL_CONNECTED)
   {
+    // Shouldn't happen with auto-reconnect on, but say so instead of failing silently
+    Serial.printf("Skipped: Wi-Fi not connected (status %d), reconnecting\n", WiFi.status());
+    WiFi.reconnect();
     return;
   }
 
@@ -1188,10 +1194,15 @@ void retrieveSchedule(void)
 
   int httpResponseCode = http.POST(requestBody);
 
+  Serial.print("Schedule HTTP response code: ");
+  Serial.println(httpResponseCode);
+
   if (httpResponseCode == 200)
   {
+    String body = http.getString();
+    Serial.println(body);
     JsonDocument reply;
-    DeserializationError err = deserializeJson(reply, http.getString());
+    DeserializationError err = deserializeJson(reply, body);
 
     if (err || reply["Plant1"].isNull() || reply["Plant2"].isNull())
     {
@@ -1207,8 +1218,9 @@ void retrieveSchedule(void)
   }
   else
   {
+    // Negative codes mean no connection, e.g. -1 = couldn't reach the server
     Serial.print("Error code 2: ");
-    Serial.println(httpResponseCode);
+    Serial.println(HTTPClient::errorToString(httpResponseCode));
   }
   http.end();
 
@@ -1343,6 +1355,7 @@ void drawStatusScreen(String line1, String line2, String line3)
 void connectWiFi(void)
 {
   WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
 
   WiFiManager wm;
   wm.setConnectTimeout(wifiConnectTimeout);
