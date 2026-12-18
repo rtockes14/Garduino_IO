@@ -6,6 +6,9 @@
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
 #include <Preferences.h>
+#include <WebServer.h>
+#include <ESPmDNS.h>
+#include "schedule_page.h"
 #include "time.h"
 #include "sntp.h"
 #include "DHT.h"
@@ -170,7 +173,7 @@ int wateringDelay2 = 3000;
 const int menuDelay = 20000;
 const int sendDataDelay = 5000;
 const int sleepDelay = 900000;
-const unsigned long scheduleDelay = 30000;       // check the server for schedule changes every 30 seconds
+const unsigned long scheduleDelay = 30000;       // how often to sync the schedule with the server
 const int FAILSAFE_DEFAULT_ML = 36;              // failsafe amount when a plant has no scheduled amount
 const int wakeDelay = 10000;
 
@@ -179,7 +182,14 @@ String serverName = "http://192.168.7.50/api/plants";
 //String serverSchedule = "https://bluegarden-6f0bc98539d7.herokuapp.com/api/device_info";
 String serverSchedule = "http://192.168.7.50/api/device_schedule";
 
+// The Pi gets a copy of the schedule whenever it changes on the Garduino
+String serverReport = "http://192.168.7.50/api/device_schedule/report";
+
 String DEVICE_ID = "2341";
+
+// The Garduino's own web page: http://garduino.local (or its IP address)
+const char* deviceHostname = "garduino";
+WebServer webServer(80);
 
 String shortName1;
 String shortName2;
@@ -230,6 +240,12 @@ Cycle cycles[MAX_CYCLES];
 int cycleCount = 0;
 Preferences storage;
 
+// The schedule is edited on the Garduino's own page, so its copy is the
+// master. It's fetched from the server only once, on a Garduino that has
+// never had a schedule; after that the Garduino sends its copy to the server.
+bool scheduleInitialized = false;
+bool scheduleNeedsReport = true;    // send once at power-on so the server matches
+
 void printCycles(void)
 {
   Serial.printf("Schedule: %d cycle(s)\n", cycleCount);
@@ -254,6 +270,8 @@ void loadCycles(void)
   }
   String name1 = storage.getString("name1", "");
   String name2 = storage.getString("name2", "");
+  // Names are saved with every schedule, so having them means it has one
+  scheduleInitialized = storage.getBool("init", false) || storage.isKey("name1");
   storage.end();
 
   if (name1.length() > 0) myPlant1.name = name1;
@@ -276,7 +294,12 @@ void saveCycles(const Cycle *newCycles, int newCount, const String &name1, const
   cycleCount = newCount;
   myPlant1.name = name1;
   myPlant2.name = name2;
+  storeCycles();
+}
 
+// Write the current schedule and plant names to flash
+void storeCycles(void)
+{
   storage.begin("garduino", false);
   if (cycleCount > 0)
   {
@@ -286,12 +309,69 @@ void saveCycles(const Cycle *newCycles, int newCount, const String &name1, const
   {
     storage.remove("cycles");
   }
-  storage.putString("name1", name1);
-  storage.putString("name2", name2);
+  storage.putString("name1", myPlant1.name);
+  storage.putString("name2", myPlant2.name);
+  storage.putBool("init", true);
   storage.end();
 
+  scheduleInitialized = true;
+  scheduleNeedsReport = true;
   Serial.println("Schedule changed, saved to flash");
   printCycles();
+}
+
+bool validCycle(int plant, int day, int hour, int minute, int mL)
+{
+  return plant >= 1 && plant <= 2 && day >= 0 && day <= 6 && hour >= 0 && hour <= 23 &&
+         minute >= 0 && minute <= 59 && mL > 0 && mL <= 2000;
+}
+
+// Keep cycles in order: plant, then day and time
+int compareCycles(const void *a, const void *b)
+{
+  const Cycle *x = (const Cycle *)a;
+  const Cycle *y = (const Cycle *)b;
+  long kx = x->plant * 100000L + x->day * 1440 + x->hour * 60 + x->minute;
+  long ky = y->plant * 100000L + y->day * 1440 + y->hour * 60 + y->minute;
+  return (kx > ky) - (kx < ky);
+}
+
+// Add a cycle from the web page. Returns an error message, or "" if added.
+String addCycle(const Cycle &c)
+{
+  if (cycleCount >= MAX_CYCLES)
+  {
+    return "The schedule is full (" + String(MAX_CYCLES) + " cycles). Remove one first.";
+  }
+  for (int i = 0; i < cycleCount; i++)
+  {
+    if (cycles[i].plant == c.plant && cycles[i].day == c.day &&
+        cycles[i].hour == c.hour && cycles[i].minute == c.minute)
+    {
+      return "That plant already has a cycle at that time.";
+    }
+  }
+  cycles[cycleCount++] = c;
+  qsort(cycles, cycleCount, sizeof(Cycle), compareCycles);
+  storeCycles();
+  return "";
+}
+
+// Remove the cycle matching c. Returns false if there isn't one.
+bool removeCycle(const Cycle &c)
+{
+  for (int i = 0; i < cycleCount; i++)
+  {
+    if (cycles[i].plant == c.plant && cycles[i].day == c.day && cycles[i].hour == c.hour &&
+        cycles[i].minute == c.minute && cycles[i].mL == c.mL)
+    {
+      memmove(&cycles[i], &cycles[i + 1], (cycleCount - i - 1) * sizeof(Cycle));
+      cycleCount--;
+      storeCycles();
+      return true;
+    }
+  }
+  return false;
 }
 
 // Minutes from now until a cycle next comes round (0 = this minute)
@@ -1294,7 +1374,8 @@ void updateNextCycles(void)
   shortName2 = myPlant2.name.substring(0, 9);
 }
 
-// Fetch the full schedule from the server and save it if it changed. If the
+// Fetch the full schedule from the server (only on a Garduino that has never
+// had one; see syncSchedule) and save it. If the
 // server can't be reached or the reply looks wrong, the saved schedule stays.
 void retrieveSchedule(void)
 {
@@ -1357,8 +1438,7 @@ void retrieveSchedule(void)
     int hour = c["hour"] | -1;
     int minute = c["minute"] | -1;
     int mL = c["amount"] | 0;
-    if (plant < 1 || plant > 2 || day < 0 || day > 6 || hour < 0 || hour > 23 ||
-        minute < 0 || minute > 59 || mL <= 0 || mL > 2000)
+    if (!validCycle(plant, day, hour, minute, mL))
     {
       Serial.println("Skipping a cycle with bad values");
       continue;
@@ -1376,8 +1456,213 @@ void retrieveSchedule(void)
   if (name1.length() == 0) name1 = myPlant1.name;
   if (name2.length() == 0) name2 = myPlant2.name;
 
+  qsort(newCycles, newCount, sizeof(Cycle), compareCycles);
   saveCycles(newCycles, newCount, name1, name2);
+  scheduleInitialized = true;
   updateNextCycles();
+}
+
+// Send the Garduino's schedule to the server so the website shows it.
+// If the server can't be reached, it tries again on the next sync.
+void reportSchedule(void)
+{
+  if (WiFi.status() != WL_CONNECTED)
+  {
+    return;
+  }
+
+  JsonDocument doc;
+  doc["device_id"] = DEVICE_ID;
+  JsonArray list = doc["cycles"].to<JsonArray>();
+  for (int i = 0; i < cycleCount; i++)
+  {
+    JsonObject c = list.add<JsonObject>();
+    c["plant"] = cycles[i].plant;
+    c["day"] = cycles[i].day;
+    c["hour"] = cycles[i].hour;
+    c["minute"] = cycles[i].minute;
+    c["amount"] = cycles[i].mL;
+  }
+  String body;
+  serializeJson(doc, body);
+
+  HTTPClient http;
+  http.setConnectTimeout(3000);
+  http.setTimeout(3000);
+  http.begin(serverReport);
+  http.addHeader("Content-Type", "application/json");
+  int code = http.POST(body);
+  http.end();
+
+  if (code == 200)
+  {
+    scheduleNeedsReport = false;
+    Serial.println("Sent schedule to server");
+  }
+  else
+  {
+    Serial.print("Couldn't send schedule to server, will retry: ");
+    Serial.println(code < 0 ? HTTPClient::errorToString(code) : String(code));
+  }
+}
+
+// Fetch the schedule if this Garduino has never had one, otherwise send
+// the server any changes made on the Garduino
+void syncSchedule(void)
+{
+  if (!scheduleInitialized)
+  {
+    retrieveSchedule();
+  }
+  else if (scheduleNeedsReport)
+  {
+    reportSchedule();
+  }
+}
+
+// ------- The Garduino's own web page --------
+
+const char* stateName(int plantState)
+{
+  switch (plantState)
+  {
+    case 1: return "DRY";
+    case 2: return "FAIR";
+    case 4: return "WET";
+    default: return "GOOD";
+  }
+}
+
+void addCycleJson(JsonObject obj, const Cycle &c)
+{
+  obj["plant"] = c.plant;
+  obj["day"] = c.day;
+  obj["hour"] = c.hour;
+  obj["minute"] = c.minute;
+  obj["amount"] = c.mL;
+}
+
+// Everything the page shows: clock, plants and the full schedule
+void sendStatus(void)
+{
+  JsonDocument doc;
+  if (timeSynced)
+  {
+    char now[12];
+    snprintf(now, sizeof(now), "%s %d:%02d", dayAbbrev(serverWeekday()), timeinfo.tm_hour, timeinfo.tm_min);
+    doc["time"] = now;
+  }
+
+  plantNumber *plants[2] = {&myPlant1, &myPlant2};
+  float levels[2] = {moisture, moisture2};
+  JsonArray plantList = doc["plants"].to<JsonArray>();
+  for (int p = 0; p < 2; p++)
+  {
+    JsonObject obj = plantList.add<JsonObject>();
+    obj["name"] = plants[p]->name;
+    obj["moisture"] = (int)levels[p];
+    obj["state"] = stateName(plants[p]->plantState);
+    if (plants[p]->DayNumber <= 6)
+    {
+      JsonObject next = obj["next"].to<JsonObject>();
+      next["day"] = plants[p]->DayNumber;
+      next["hour"] = plants[p]->hour;
+      next["minute"] = plants[p]->minute;
+      next["amount"] = plants[p]->mL;
+    }
+  }
+
+  JsonArray list = doc["cycles"].to<JsonArray>();
+  for (int i = 0; i < cycleCount; i++)
+  {
+    addCycleJson(list.add<JsonObject>(), cycles[i]);
+  }
+
+  String body;
+  serializeJson(doc, body);
+  webServer.send(200, "application/json", body);
+}
+
+void sendError(int code, const String &message)
+{
+  JsonDocument doc;
+  doc["error"] = message;
+  String body;
+  serializeJson(doc, body);
+  webServer.send(code, "application/json", body);
+}
+
+// Read a cycle sent by the page. Returns false (and replies) if it's not valid.
+bool readCycle(Cycle &c)
+{
+  JsonDocument doc;
+  if (deserializeJson(doc, webServer.arg("plain")))
+  {
+    sendError(400, "Couldn't read the request.");
+    return false;
+  }
+  int plant = doc["plant"] | 0;
+  int day = doc["day"] | -1;
+  int hour = doc["hour"] | -1;
+  int minute = doc["minute"] | -1;
+  int mL = doc["amount"] | 0;
+  if (!validCycle(plant, day, hour, minute, mL))
+  {
+    sendError(400, "Check the plant, day, time and amount (1 to 2000 mL).");
+    return false;
+  }
+  c = {(uint8_t)plant, (uint8_t)day, (uint8_t)hour, (uint8_t)minute, (uint16_t)mL};
+  return true;
+}
+
+void startWebServer(void)
+{
+  if (MDNS.begin(deviceHostname))
+  {
+    MDNS.addService("http", "tcp", 80);
+    Serial.printf("Web page: http://%s.local\n", deviceHostname);
+  }
+
+  webServer.on("/", HTTP_GET, []() {
+    webServer.send_P(200, "text/html", SCHEDULE_PAGE);
+  });
+
+  webServer.on("/api/status", HTTP_GET, []() {
+    sendStatus();
+  });
+
+  webServer.on("/api/cycles/add", HTTP_POST, []() {
+    Cycle c;
+    if (!readCycle(c)) return;
+    String problem = addCycle(c);
+    if (problem.length() > 0)
+    {
+      sendError(409, problem);
+      return;
+    }
+    updateNextCycles();
+    sendStatus();
+  });
+
+  webServer.on("/api/cycles/remove", HTTP_POST, []() {
+    Cycle c;
+    if (!readCycle(c)) return;
+    if (!removeCycle(c))
+    {
+      sendError(404, "That cycle isn't in the schedule any more.");
+      return;
+    }
+    updateNextCycles();
+    sendStatus();
+  });
+
+  webServer.onNotFound([]() {
+    sendError(404, "Not found");
+  });
+
+  webServer.begin();
+  Serial.print("Web page also at: http://");
+  Serial.println(WiFi.localIP());
 }
 
 void postData(void)
@@ -1591,6 +1876,7 @@ void setup(void)
   u8g2.begin();
 
   connectWiFi();
+  startWebServer();
 
   //dht.begin();
 
@@ -1645,9 +1931,9 @@ void setup(void)
   Serial.println("CalibratSensorWet");
   calibrateSensorsWet();
 
-  retrieveSchedule();
+  syncSchedule();
   schedulePreviousMillis = millis();
-  Serial.println("Retrieved Schedules\n\n");
+  Serial.println("Schedule synced\n\n");
   
   initSetup = true;
 }
@@ -1660,6 +1946,8 @@ void setup(void)
 
 void loop(void) 
 {
+  webServer.handleClient();
+
   if (initSetup)
   {
     initSetup = false;
@@ -1750,11 +2038,11 @@ void loop(void)
 
   postData();
 
-  // Check the server for schedule changes every 30 seconds
+  // Sync the schedule with the server every 30 seconds
   if (currentMillis - schedulePreviousMillis >= scheduleDelay)
   {
     schedulePreviousMillis = currentMillis;
-    retrieveSchedule();
+    syncSchedule();
   }
 
   u8g2.clearBuffer();
