@@ -5,6 +5,7 @@
 #include <WiFiManager.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
+#include <Preferences.h>
 #include "time.h"
 #include "sntp.h"
 #include "DHT.h"
@@ -74,8 +75,8 @@ const int setupPortalTimeout = 180;                   // s before restarting to 
 
 const char* ntpServer1 = "pool.ntp.org";
 const char* ntpServer2 = "time.nist.gov";
-const long  gmtOffset_sec = -21600;
-const int   daylightOffset_sec = 3600;
+// US Central time with daylight saving (CST/CDT), the time the schedules use
+const char* timeZone = "CST6CDT,M3.2.0,M11.1.0";
 
 const int dry = 595;
 const int wet = 239;
@@ -99,6 +100,16 @@ struct plantNumber
   int plantState;       // 1. Dry   2. Fair   3. Good   4. Wet
   int lastScheduledSlot;   // minute-of-week of the last scheduled cycle run, -1 = none
   long lastScheduledDay;   // date that cycle ran on
+};
+
+// One saved watering cycle (see "Schedule kept on the ESP32" below)
+struct Cycle
+{
+  uint8_t plant;      // 1 or 2
+  uint8_t day;        // 0 = Monday ... 6 = Sunday
+  uint8_t hour;
+  uint8_t minute;
+  uint16_t mL;
 };
 
 const int BOX_HEIGHT = 15;
@@ -166,7 +177,7 @@ const int wakeDelay = 10000;
 //String serverName = "https://bluegarden-6f0bc98539d7.herokuapp.com/api/plants";
 String serverName = "http://192.168.7.50/api/plants";
 //String serverSchedule = "https://bluegarden-6f0bc98539d7.herokuapp.com/api/device_info";
-String serverSchedule = "http://192.168.7.50/api/device_info";
+String serverSchedule = "http://192.168.7.50/api/device_schedule";
 
 String DEVICE_ID = "2341";
 
@@ -208,6 +219,87 @@ int serverWeekday(void)
 const char* dayAbbrev(int day)
 {
   return (day >= 0 && day <= 6) ? DaysoftheWeek[day] : DaysoftheWeek[7];
+}
+
+// ------- Schedule kept on the ESP32 --------
+// The full list of watering cycles lives in flash, so the Garduino keeps
+// watering on schedule even when the server is down or after a power cut.
+// The server's copy is fetched every 30 seconds and saved only if it changed.
+const int MAX_CYCLES = 64;
+Cycle cycles[MAX_CYCLES];
+int cycleCount = 0;
+Preferences storage;
+
+void printCycles(void)
+{
+  Serial.printf("Schedule: %d cycle(s)\n", cycleCount);
+  for (int i = 0; i < cycleCount; i++)
+  {
+    Serial.printf("  plant %d  %s %d:%02d  %d mL\n", cycles[i].plant, dayAbbrev(cycles[i].day),
+                  cycles[i].hour, cycles[i].minute, cycles[i].mL);
+  }
+}
+
+void loadCycles(void)
+{
+  storage.begin("garduino", true);
+  cycleCount = storage.getBytesLength("cycles") / sizeof(Cycle);
+  if (cycleCount > MAX_CYCLES)
+  {
+    cycleCount = 0;   // not something we wrote; ignore it
+  }
+  if (cycleCount > 0)
+  {
+    storage.getBytes("cycles", cycles, cycleCount * sizeof(Cycle));
+  }
+  String name1 = storage.getString("name1", "");
+  String name2 = storage.getString("name2", "");
+  storage.end();
+
+  if (name1.length() > 0) myPlant1.name = name1;
+  if (name2.length() > 0) myPlant2.name = name2;
+  Serial.println("Loaded saved schedule from flash");
+  printCycles();
+}
+
+// Write to flash only when something changed, to spare the flash memory
+void saveCycles(const Cycle *newCycles, int newCount, const String &name1, const String &name2)
+{
+  bool sameCycles = newCount == cycleCount &&
+                    memcmp(newCycles, cycles, newCount * sizeof(Cycle)) == 0;
+  if (sameCycles && name1 == myPlant1.name && name2 == myPlant2.name)
+  {
+    return;
+  }
+
+  memcpy(cycles, newCycles, newCount * sizeof(Cycle));
+  cycleCount = newCount;
+  myPlant1.name = name1;
+  myPlant2.name = name2;
+
+  storage.begin("garduino", false);
+  if (cycleCount > 0)
+  {
+    storage.putBytes("cycles", cycles, cycleCount * sizeof(Cycle));
+  }
+  else
+  {
+    storage.remove("cycles");
+  }
+  storage.putString("name1", name1);
+  storage.putString("name2", name2);
+  storage.end();
+
+  Serial.println("Schedule changed, saved to flash");
+  printCycles();
+}
+
+// Minutes from now until a cycle next comes round (0 = this minute)
+int minutesUntil(const Cycle &c)
+{
+  int now = serverWeekday() * 1440 + timeinfo.tm_hour * 60 + timeinfo.tm_min;
+  int at = c.day * 1440 + c.hour * 60 + c.minute;
+  return (at - now + 7 * 1440) % (7 * 1440);
 }
 
 // 'New Piskel-1', 47x47px
@@ -668,38 +760,44 @@ void waterEnd(void)
   startState = 0;
 }
 
-// Run a plant's scheduled cycle when its day, hour and minute come round.
-// Each cycle runs once (remembered by its minute of the week and the date),
-// so a plant can have several cycles a day but no cycle can run twice.
-void checkScheduledCycle(plantNumber &plant, int plantNum)
-{
-  int today = serverWeekday();
-  if (plant.DayNumber != today || plant.hour != timeinfo.tm_hour ||
-      plant.minute != timeinfo.tm_min || plant.mL <= 0)
-  {
-    return;
-  }
-
-  int slot = today * 1440 + plant.hour * 60 + plant.minute;
-  if (plant.lastScheduledSlot == slot && plant.lastScheduledDay == todayStamp())
-  {
-    return;   // already ran this cycle
-  }
-  plant.lastScheduledSlot = slot;
-  plant.lastScheduledDay = todayStamp();
-
-  Serial.printf("Scheduled cycle for plant %d\n", plantNum);
-  startCycleActive(counter, counter2, k, plantNum);
-}
-
+// Run any saved cycle whose day, hour and minute is now. Each plant
+// remembers the last cycle it ran (minute of the week + date), so a cycle
+// runs once even though this is checked many times during that minute. A
+// plant can have several cycles a day; two at the same minute run once.
 void checkSchedule()
 {
   if (!timeSynced)
   {
     return;
   }
-  checkScheduledCycle(myPlant1, 1);
-  checkScheduledCycle(myPlant2, 2);
+
+  int today = serverWeekday();
+  plantNumber *plants[2] = {&myPlant1, &myPlant2};
+  int *delays[2] = {&wateringDelay1, &wateringDelay2};
+
+  for (int i = 0; i < cycleCount; i++)
+  {
+    const Cycle &c = cycles[i];
+    if (c.day != today || c.hour != timeinfo.tm_hour || c.minute != timeinfo.tm_min)
+    {
+      continue;
+    }
+
+    plantNumber &plant = *plants[c.plant - 1];
+    int slot = c.day * 1440 + c.hour * 60 + c.minute;
+    if (plant.lastScheduledSlot == slot && plant.lastScheduledDay == todayStamp())
+    {
+      continue;   // already ran this cycle
+    }
+    plant.lastScheduledSlot = slot;
+    plant.lastScheduledDay = todayStamp();
+
+    Serial.printf("Scheduled cycle: plant %d, %d mL\n", c.plant, c.mL);
+    *delays[c.plant - 1] = determineWateringDelay(c.mL);
+    startCycleActive(counter, counter2, k, c.plant);
+  }
+
+  updateNextCycles();
 }
 
 // Failsafe watering when the soil reads dry. It only runs on a day the plant
@@ -1150,24 +1248,54 @@ void menuStateReturn(void)
   }
 }
 
-// Copy one plant's next cycle from the server's reply. "Plant1" and "Plant2"
-// always map to myPlant1 and myPlant2, whatever the plants are called.
-void applySchedule(plantNumber &plant, int &wateringDelay, JsonVariantConst info)
+// Show each plant's next cycle on the screen, worked out from the saved
+// schedule. Day 7 ("N/A") means the plant has no cycles.
+void updateNextCycles(void)
 {
-  if (info["Plant_name"].is<const char*>())
-  {
-    plant.name = info["Plant_name"].as<const char*>();
-  }
-  plant.DayNumber = info["Day"].isNull() ? 7 : info["Day"].as<int>();
-  plant.hour = info["Hour"].as<int>();
-  plant.minute = info["Minute"].as<int>();
-  plant.mL = info["Amount"].as<int>();
-  // The failsafe uses the scheduled amount, or a small default if there is none
-  wateringDelay = determineWateringDelay(plant.mL > 0 ? plant.mL : FAILSAFE_DEFAULT_ML);
+  plantNumber *plants[2] = {&myPlant1, &myPlant2};
+  int *delays[2] = {&wateringDelay1, &wateringDelay2};
 
-  Serial.printf("%s: day %d at %d:%02d, %d mL\n", plant.name.c_str(), plant.DayNumber, plant.hour, plant.minute, plant.mL);
+  for (int p = 0; p < 2; p++)
+  {
+    int best = -1;
+    int bestWait = 0;
+    for (int i = 0; i < cycleCount; i++)
+    {
+      if (cycles[i].plant != p + 1) continue;
+      // Before the clock is set, just show the first cycle of the week
+      int wait = timeSynced ? minutesUntil(cycles[i]) : cycles[i].day * 1440 + cycles[i].hour * 60 + cycles[i].minute;
+      if (best < 0 || wait < bestWait)
+      {
+        best = i;
+        bestWait = wait;
+      }
+    }
+
+    plantNumber &plant = *plants[p];
+    if (best < 0)
+    {
+      plant.DayNumber = 7;
+      plant.hour = 0;
+      plant.minute = 0;
+      plant.mL = 0;
+    }
+    else
+    {
+      plant.DayNumber = cycles[best].day;
+      plant.hour = cycles[best].hour;
+      plant.minute = cycles[best].minute;
+      plant.mL = cycles[best].mL;
+    }
+    // Manual and failsafe watering use the next scheduled amount, or a small default
+    *delays[p] = determineWateringDelay(plant.mL > 0 ? plant.mL : FAILSAFE_DEFAULT_ML);
+  }
+
+  shortName1 = myPlant1.name.substring(0, 9);
+  shortName2 = myPlant2.name.substring(0, 9);
 }
 
+// Fetch the full schedule from the server and save it if it changed. If the
+// server can't be reached or the reply looks wrong, the saved schedule stays.
 void retrieveSchedule(void)
 {
   Serial.print("\nChecking schedule: ");
@@ -1197,35 +1325,59 @@ void retrieveSchedule(void)
   Serial.print("Schedule HTTP response code: ");
   Serial.println(httpResponseCode);
 
-  if (httpResponseCode == 200)
-  {
-    String body = http.getString();
-    Serial.println(body);
-    JsonDocument reply;
-    DeserializationError err = deserializeJson(reply, body);
-
-    if (err || reply["Plant1"].isNull() || reply["Plant2"].isNull())
-    {
-      // Keep the current schedule rather than replacing it with zeros
-      Serial.print("Schedule reply not understood, keeping current schedule: ");
-      Serial.println(err.c_str());
-    }
-    else
-    {
-      applySchedule(myPlant1, wateringDelay1, reply["Plant1"]);
-      applySchedule(myPlant2, wateringDelay2, reply["Plant2"]);
-    }
-  }
-  else
+  if (httpResponseCode != 200)
   {
     // Negative codes mean no connection, e.g. -1 = couldn't reach the server
-    Serial.print("Error code 2: ");
-    Serial.println(HTTPClient::errorToString(httpResponseCode));
+    Serial.print("Keeping saved schedule. Error code 2: ");
+    Serial.println(httpResponseCode < 0 ? HTTPClient::errorToString(httpResponseCode) : http.getString());
+    http.end();
+    return;
   }
+
+  String body = http.getString();
   http.end();
 
-  shortName1 = myPlant1.name.substring(0, 9);
-  shortName2 = myPlant2.name.substring(0, 9);
+  JsonDocument reply;
+  DeserializationError err = deserializeJson(reply, body);
+  if (err || !reply["cycles"].is<JsonArrayConst>() || !reply["plants"].is<JsonArrayConst>())
+  {
+    Serial.print("Schedule reply not understood, keeping saved schedule: ");
+    Serial.println(err ? err.c_str() : body.c_str());
+    return;
+  }
+
+  // Build the new list, skipping anything out of range
+  Cycle newCycles[MAX_CYCLES];
+  memset(newCycles, 0, sizeof(newCycles));
+  int newCount = 0;
+  for (JsonObjectConst c : reply["cycles"].as<JsonArrayConst>())
+  {
+    int plant = c["plant"] | 0;
+    int day = c["day"] | -1;
+    int hour = c["hour"] | -1;
+    int minute = c["minute"] | -1;
+    int mL = c["amount"] | 0;
+    if (plant < 1 || plant > 2 || day < 0 || day > 6 || hour < 0 || hour > 23 ||
+        minute < 0 || minute > 59 || mL <= 0 || mL > 2000)
+    {
+      Serial.println("Skipping a cycle with bad values");
+      continue;
+    }
+    if (newCount == MAX_CYCLES)
+    {
+      Serial.printf("More than %d cycles, ignoring the rest\n", MAX_CYCLES);
+      break;
+    }
+    newCycles[newCount++] = {(uint8_t)plant, (uint8_t)day, (uint8_t)hour, (uint8_t)minute, (uint16_t)mL};
+  }
+
+  String name1 = reply["plants"][0] | "";
+  String name2 = reply["plants"][1] | "";
+  if (name1.length() == 0) name1 = myPlant1.name;
+  if (name2.length() == 0) name2 = myPlant2.name;
+
+  saveCycles(newCycles, newCount, name1, name2);
+  updateNextCycles();
 }
 
 void postData(void)
@@ -1421,7 +1573,7 @@ void setup(void)
    * should be OK if your time zone does not need to adjust daylightOffset twice a year,
    * in such a case time adjustment won't be handled automagicaly.
    */
-  configTime(gmtOffset_sec, daylightOffset_sec, ntpServer1, ntpServer2);
+  configTzTime(timeZone, ntpServer1, ntpServer2);
 
   /**
    * A more convenient approach to handle TimeZones with daylightOffset 
@@ -1429,6 +1581,11 @@ void setup(void)
    * A list of rules for your zone could be obtained from https://github.com/esp8266/Arduino/blob/master/cores/esp8266/TZ.h
    */
   //configTzTime(time_zone, ntpServer1, ntpServer2);
+
+  // Use the schedule saved in flash right away, so the Garduino waters on
+  // schedule even if Wi-Fi or the server isn't available
+  loadCycles();
+  updateNextCycles();
 
   // Start the screen first so Wi-Fi setup can show messages on it
   u8g2.begin();
