@@ -3,3 +3,6 @@
 .vscode/c_cpp_properties.json
 .vscode/launch.json
 .vscode/ipch
+
+# Wi-Fi update password (see ota_secrets.example.ini)
+ota_secrets.ini
