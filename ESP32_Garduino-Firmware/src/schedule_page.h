@@ -38,7 +38,11 @@ const char SCHEDULE_PAGE[] PROGMEM = R"rawliteral(<!DOCTYPE html>
   .row:first-of-type { border-top: 0; }
   .row b { font-family: "DejaVu Sans Mono", Menlo, Consolas, monospace; }
   #msg { min-height: 1.4em; margin-top: 10px; }
-  #msg.bad { color: var(--bad); }
+  #msg.bad, #fwmsg.bad { color: var(--bad); }
+  #fwmsg { min-height: 1.4em; margin-top: 10px; }
+  .fwhead { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+  .tag { font-size: .8rem; color: var(--dim); border: 1px solid var(--line); border-radius: 6px; padding: 1px 6px; margin-left: 6px; }
+  .notes { color: var(--dim); font-size: .92rem; }
 </style>
 </head>
 <body>
@@ -59,6 +63,14 @@ const char SCHEDULE_PAGE[] PROGMEM = R"rawliteral(<!DOCTYPE html>
 
   <h2>Schedule</h2>
   <div class="list" id="list"></div>
+
+  <h2>Firmware</h2>
+  <div class="card">
+    <div class="fwhead"><span>Running <b id="fwnow"></b></span>
+      <button class="small" id="fwcheck">Check for updates</button></div>
+    <div id="fwlist"></div>
+  </div>
+  <div id="fwmsg"></div>
 </main>
 
 <script>
@@ -137,8 +149,9 @@ async function load() {
     const r = await fetch("/api/status", { cache: "no-store" });
     state = await r.json();
     render();
+    followInstall();
   } catch (e) {
-    say("Can't reach the Garduino. Is it powered and on Wi-Fi?", true);
+    if (!installing) say("Can't reach the Garduino. Is it powered and on Wi-Fi?", true);
   }
 }
 
@@ -168,8 +181,113 @@ $("add").onsubmit = e => {
   });
 };
 
+// ----- Firmware: every version published to the Pi -----
+let installing = null;   // { version, since } while an install is under way
+
+function fwsay(text, bad) {
+  $("fwmsg").textContent = text;
+  $("fwmsg").className = bad ? "bad" : "";
+}
+
+function cmpVersion(a, b) {
+  const x = a.split(".").map(Number), y = b.split(".").map(Number);
+  for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) - (y[i] || 0);
+  return 0;
+}
+
+async function checkFirmware() {
+  $("fwcheck").disabled = true;
+  fwsay("Asking the Pi...");
+  try {
+    const r = await fetch("/api/firmware", { cache: "no-store" });
+    const reply = await r.json();
+    if (!r.ok) throw new Error(reply.error || "Something went wrong");
+    showVersions(reply);
+  } catch (e) {
+    fwsay(e.message === "Failed to fetch" ? "Can't reach the Garduino." : e.message, true);
+  } finally {
+    $("fwcheck").disabled = false;
+  }
+}
+
+function showVersions(reply) {
+  const list = $("fwlist");
+  list.innerHTML = "";
+  const newest = reply.versions[0];
+  fwsay(!newest ? "The Pi has no versions yet. Publish one from PlatformIO." :
+        cmpVersion(newest.version, reply.current) > 0 ? `v${newest.version} is available.` :
+        "This is the newest version.");
+  reply.versions.forEach(v => {
+    const row = document.createElement("div");
+    row.className = "row";
+    const info = document.createElement("span");
+    const name = document.createElement("b");
+    name.textContent = "v" + v.version;
+    info.append(name);
+    const age = cmpVersion(v.version, reply.current);
+    const tag = document.createElement("span");
+    tag.className = "tag";
+    tag.textContent = age === 0 ? "running" : age > 0 ? "newer" : "older";
+    info.append(tag);
+    const notes = document.createElement("div");
+    notes.className = "notes";
+    notes.textContent = [v.published, v.notes].filter(Boolean).join(" · ");
+    info.append(notes);
+    row.append(info);
+    if (age !== 0) {
+      const btn = document.createElement("button");
+      btn.className = "small";
+      btn.textContent = age > 0 ? "Install" : "Go back";
+      btn.onclick = () => install(v.version, age < 0);
+      row.append(btn);
+    }
+    list.append(row);
+  });
+}
+
+async function install(version, older) {
+  const what = older ? `Go back to the older v${version}?` : `Install v${version}?`;
+  if (!confirm(`${what} The Garduino restarts, which takes about a minute. Watering isn't affected.`)) return;
+  document.querySelectorAll("#fwlist button, #fwcheck").forEach(b => b.disabled = true);
+  try {
+    const r = await fetch("/api/firmware/install", { method: "POST", headers: { "Content-Type": "application/json" },
+                                                     body: JSON.stringify({ version }) });
+    const reply = await r.json();
+    if (!r.ok) throw new Error(reply.error || "Something went wrong");
+    installing = { version, since: Date.now() };
+    // Watch closely while it installs and restarts
+    const watch = setInterval(() => installing ? load() : clearInterval(watch), 3000);
+    $("fwlist").innerHTML = "";
+    fwsay(`Installing v${version}. Don't unplug the Garduino; this page will update when it's back.`);
+  } catch (e) {
+    fwsay(e.message === "Failed to fetch" ? "Can't reach the Garduino." : e.message, true);
+    document.querySelectorAll("#fwlist button, #fwcheck").forEach(b => b.disabled = false);
+  }
+}
+
+// Called with every status: notices when an install has finished or failed
+function followInstall() {
+  $("fwnow").textContent = "v" + state.firmware;
+  if (!installing) return;
+  if (state.firmware === installing.version) {
+    fwsay(`Now running v${installing.version}.`);
+    installing = null;
+    $("fwcheck").disabled = false;
+  } else if (state.update_error) {
+    fwsay(state.update_error, true);
+    installing = null;
+    $("fwcheck").disabled = false;
+  } else if (Date.now() - installing.since > 180000) {
+    fwsay("The install is taking longer than expected. Check the Garduino's screen.", true);
+    installing = null;
+    $("fwcheck").disabled = false;
+  }
+}
+
+$("fwcheck").onclick = checkFirmware;
+
 load();
-setInterval(load, 15000);
+setInterval(() => load(), 15000);
 </script>
 </body>
 </html>
